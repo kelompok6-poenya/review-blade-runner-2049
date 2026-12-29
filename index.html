@@ -514,6 +514,29 @@
     display: flex;
   }
 
+  .clip-retry-btn {
+    margin-top: 0.35rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    padding: 0.45rem 0.95rem;
+    border-radius: 999px;
+    background: #C2410C;
+    color: #FFFDF9;
+    border: 1px solid #FDBA74;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 160ms ease, transform 160ms ease;
+  }
+
+  .clip-retry-btn:hover {
+    background: #9A3412;
+    transform: translateY(-1px);
+  }
+
   /* =====================================================================
      FILTER TABS & FLOW STAGE TABS
      ===================================================================== */
@@ -924,6 +947,10 @@
           <i data-lucide="video-off" class="w-10 h-10 text-amber-500 mb-3"></i>
           <p class="font-display font-bold text-base">Video belum dapat dimuat dari CDN maupun fallback.</p>
           <p id="modal-error-detail" class="font-mono-tech text-xs text-zinc-400 mt-1 break-all max-w-xl"></p>
+          <button id="modal-retry-btn" type="button" class="clip-retry-btn mt-4">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            <span>Coba Muat Ulang</span>
+          </button>
         </div>
       </div>
 
@@ -1723,9 +1750,119 @@ window.MICROSITE_DATA = {
     activeFlowStage: 'all',
     filterE: 'Semua',
     modalOpen: false,
+    currentModalClipId: null,
     observer: null,
+    activeVideos: new Set(),
     uidCounter: 0
   };
+
+  function isMobileDevice() {
+    const ua = navigator.userAgent || '';
+    const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const isMobileUA = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+    const isNarrow = (window.innerWidth || document.documentElement.clientWidth || 1024) < 768;
+    return isIOS || isMobileUA || isNarrow;
+  }
+
+  function setStatusPill(video, label) {
+    if (!video || !video.id) return;
+    const pill = document.querySelector('[data-status-for="' + video.id + '"] .status-text');
+    if (pill) pill.textContent = label;
+  }
+
+  /**
+   * Melepas decoder video (sangat penting untuk batas memori Safari iOS).
+   */
+  function unloadVideo(video) {
+    if (!video) return;
+    video.dataset.active = '0';
+    video.dataset.loaded = '0';
+    video.dataset.unloading = '1';
+    try {
+      if (!video.paused) video.pause();
+      if (video.getAttribute('src')) {
+        video.removeAttribute('src');
+        video.load();
+      }
+    } catch (err) {
+      // Abaikan abort error bawaan browser saat melepas src
+    }
+    STATE.activeVideos.delete(video);
+    const shell = document.getElementById(video.id + '-shell');
+    if (shell) shell.classList.remove('has-error');
+    setStatusPill(video, 'IDLE');
+    window.setTimeout(function () {
+      video.dataset.unloading = '0';
+    }, 0);
+  }
+
+  /**
+   * Menjaga agar jumlah video yang aktif/termuat tidak melebihi batas decoder Safari iOS.
+   */
+  function enforceActiveVideoBudget(excludeVideo) {
+    const maxSlots = 3;
+    // Bersihkan node video yang sudah lepas dari DOM (mis. setelah filter tab)
+    Array.from(STATE.activeVideos).forEach(function (v) {
+      if (!document.body.contains(v) || !v.getAttribute('src')) {
+        STATE.activeVideos.delete(v);
+      }
+    });
+
+    if (STATE.activeVideos.size < maxSlots) return;
+
+    // Prioritaskan melepas video yang sedang tidak terlihat (data-active !== '1')
+    const candidates = Array.from(STATE.activeVideos).filter(function (v) {
+      return v !== excludeVideo && v.dataset.active !== '1';
+    });
+
+    while (STATE.activeVideos.size >= maxSlots && candidates.length > 0) {
+      unloadVideo(candidates.shift());
+    }
+  }
+
+  /**
+   * Mengisi src secara lazy dari data-src / data-fallback-src lalu memutar video.
+   */
+  function loadAndPlayVideo(video, useFallback) {
+    if (!video || STATE.modalOpen) return;
+
+    const targetSrc = useFallback
+      ? video.getAttribute('data-fallback-src')
+      : video.getAttribute('data-src');
+
+    if (!targetSrc) return;
+
+    const shell = document.getElementById(video.id + '-shell');
+    if (shell) shell.classList.remove('has-error');
+
+    enforceActiveVideoBudget(video);
+
+    video.dataset.unloading = '0';
+    video.dataset.active = '1';
+
+    const currentSrc = video.getAttribute('src');
+    if (!currentSrc || currentSrc !== targetSrc) {
+      video.setAttribute('src', targetSrc);
+      video.dataset.loaded = '1';
+      STATE.activeVideos.add(video);
+      setStatusPill(video, useFallback ? 'JSDELIVR' : 'LOAD');
+      try {
+        video.load();
+      } catch (err) {
+        // Abaikan error sinkron saat load
+      }
+    } else {
+      video.dataset.loaded = '1';
+      STATE.activeVideos.add(video);
+    }
+
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(function () {
+        // Safari iOS dapat menunda autoplay sesaat saat buffer belum siap atau Low Power Mode aktif
+      });
+    }
+  }
 
   /* ------------------------------------------------------------------------
      1. UTILITIES: SAFE HTML, RICH TEXT, CDN URLS & LUCIDE ICONS
@@ -1805,8 +1942,8 @@ window.MICROSITE_DATA = {
   }
 
   /**
-   * Membangun pemutar video HTML5 autoplay (muted loop playsinline) dengan
-   * tombol Mute/Unmute, tombol Modal Fullscreen, dan auto-fallback ke GitHub Pages.
+   * Membangun pemutar video HTML5 true lazy-loading (tanpa atribut src awal).
+   * URL utama disimpan di data-src dan URL cadangan di data-fallback-src.
    */
   function renderClipPlayer(clipId, compact) {
     const clip = DATA.clips[clipId];
@@ -1825,12 +1962,15 @@ window.MICROSITE_DATA = {
       '<div class="clip-shell" id="' + uid + '-shell">' +
         '<video id="' + uid + '"' +
           ' class="auto-clip"' +
-          ' src="' + escapeHtml(primaryUrl(clip.file)) + '"' +
+          ' data-src="' + escapeHtml(primaryUrl(clip.file)) + '"' +
+          ' data-fallback-src="' + escapeHtml(fallbackUrl(clip.file)) + '"' +
           ' data-clip-id="' + escapeHtml(clip.id) + '"' +
           ' data-clip-file="' + escapeHtml(clip.file) + '"' +
-          ' data-fallback="' + escapeHtml(fallbackUrl(clip.file)) + '"' +
+          ' data-loaded="0"' +
+          ' data-active="0"' +
           ' data-used-fallback="0"' +
-          ' autoplay muted loop playsinline preload="metadata"' +
+          ' data-unloading="0"' +
+          ' autoplay muted loop playsinline preload="none"' +
           ' aria-label="' + escapeHtml(clip.id + ' - ' + clip.label) + '">' +
         '</video>' +
 
@@ -1848,7 +1988,7 @@ window.MICROSITE_DATA = {
         '<!-- Indikator Status Bawah Kiri -->' +
         '<div class="clip-status-pill" data-status-for="' + uid + '">' +
           '<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>' +
-          '<span class="status-text">AUTO</span>' +
+          '<span class="status-text">IDLE</span>' +
         '</div>' +
 
         '<!-- 2 Tombol Ringkas Bawah Kanan: Suara & Perbesar -->' +
@@ -1863,11 +2003,15 @@ window.MICROSITE_DATA = {
           '</button>' +
         '</div>' +
 
-        '<!-- Pesan Fallback Error Jika Kedua CDN Gagal -->' +
+        '<!-- Pesan Fallback Error Jika Kedua CDN Gagal Saat Video Aktif di Layar -->' +
         '<div class="clip-error-banner">' +
-          '<i data-lucide="film" class="w-7 h-7 text-amber-400"></i>' +
+          '<i data-lucide="wifi-off" class="w-7 h-7 text-amber-400"></i>' +
           '<div class="font-display text-sm font-bold">' + escapeHtml(clip.id) + ' — ' + escapeHtml(clip.label) + '</div>' +
           '<div class="font-mono-tech text-[11px] text-zinc-400">Gagal memuat dari GitHub Pages &amp; jsDelivr.</div>' +
+          '<button type="button" class="clip-retry-btn" data-action="retry-video" data-target="' + uid + '">' +
+            '<i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>' +
+            '<span>Coba Muat Ulang</span>' +
+          '</button>' +
         '</div>' +
       '</div>'
     );
@@ -1877,7 +2021,14 @@ window.MICROSITE_DATA = {
     const scope = root || document;
     const videos = scope.querySelectorAll('video.auto-clip');
 
-    // Bersihkan observer lama bila re-render seluruh dokumen / bagian
+    // Bersihkan referensi video yang sudah tidak ada di DOM (mis. setelah ganti tab filter)
+    Array.from(STATE.activeVideos).forEach(function (v) {
+      if (!document.body.contains(v)) {
+        STATE.activeVideos.delete(v);
+      }
+    });
+
+    // Bersihkan observer lama bila re-render seluruh dokumen
     if (!root && STATE.observer) {
       STATE.observer.disconnect();
       STATE.observer = null;
@@ -1888,26 +2039,43 @@ window.MICROSITE_DATA = {
         function (entries) {
           entries.forEach(function (entry) {
             const video = entry.target;
-            const statusPill = document.querySelector('[data-status-for="' + video.id + '"] .status-text');
-            if (entry.isIntersecting && entry.intersectionRatio >= 0.35 && !STATE.modalOpen) {
-              const p = video.play();
-              if (p && typeof p.catch === 'function') {
-                p.catch(function () {});
-              }
-              if (statusPill && video.dataset.usedFallback !== '1') {
-                statusPill.textContent = 'PLAY';
+
+            if (entry.isIntersecting && entry.intersectionRatio >= 0.1) {
+              video.dataset.active = '1';
+              if (STATE.modalOpen) return;
+
+              const currentSrc = video.getAttribute('src');
+              if (!currentSrc || video.dataset.loaded !== '1') {
+                // Muat ulang bersih dari URL utama (data-src)
+                video.dataset.usedFallback = '0';
+                loadAndPlayVideo(video, false);
+              } else {
+                const shell = document.getElementById(video.id + '-shell');
+                if (shell && shell.classList.contains('has-error')) {
+                  return;
+                }
+                const p = video.play();
+                if (p && typeof p.catch === 'function') {
+                  p.catch(function () {});
+                }
+                setStatusPill(video, video.dataset.usedFallback === '1' ? 'JSDELIVR' : 'PLAY');
               }
             } else {
+              video.dataset.active = '0';
               if (!video.paused) {
                 video.pause();
               }
-              if (statusPill && video.dataset.usedFallback !== '1') {
-                statusPill.textContent = 'PAUSE';
+
+              // Khusus mobile/iOS atau jika jumlah video aktif > 3, lepas src untuk menghemat slot decoder
+              if (video.dataset.loaded === '1' && (isMobileDevice() || STATE.activeVideos.size > 3)) {
+                unloadVideo(video);
+              } else if (video.dataset.loaded === '1') {
+                setStatusPill(video, 'PAUSE');
               }
             }
           });
         },
-        { threshold: [0, 0.35, 0.65] }
+        { rootMargin: '200px 0px', threshold: 0.1 }
       );
     }
 
@@ -1915,17 +2083,32 @@ window.MICROSITE_DATA = {
       if (video.dataset.boundVideo !== '1') {
         video.dataset.boundVideo = '1';
 
-        video.addEventListener('error', function () {
+        video.addEventListener('playing', function () {
           const shell = document.getElementById(video.id + '-shell');
-          const statusPill = document.querySelector('[data-status-for="' + video.id + '"] .status-text');
+          if (shell) shell.classList.remove('has-error');
+          setStatusPill(video, video.dataset.usedFallback === '1' ? 'JSDELIVR' : 'PLAY');
+        });
+
+        video.addEventListener('error', function () {
+          // Abaikan event error palsu saat src dikosongkan / video di-unload / video tidak sedang aktif di layar
+          if (video.dataset.unloading === '1') return;
+          if (!video.getAttribute('src')) return;
+          if (video.dataset.loaded !== '1') return;
+          if (video.dataset.active !== '1') return;
+
+          const shell = document.getElementById(video.id + '-shell');
 
           if (video.dataset.usedFallback !== '1') {
             video.dataset.usedFallback = '1';
-            const fb = video.getAttribute('data-fallback');
+            const fb = video.getAttribute('data-fallback-src');
             if (fb) {
-              video.src = fb;
-              video.load();
-              if (statusPill) statusPill.textContent = 'JSDELIVR';
+              setStatusPill(video, 'JSDELIVR');
+              video.setAttribute('src', fb);
+              try {
+                video.load();
+              } catch (err) {
+                // Abaikan error sinkron saat load fallback
+              }
               const playPromise = video.play();
               if (playPromise && typeof playPromise.catch === 'function') {
                 playPromise.catch(function () {});
@@ -1934,6 +2117,7 @@ window.MICROSITE_DATA = {
             }
           }
 
+          setStatusPill(video, 'ERROR');
           if (shell) {
             shell.classList.add('has-error');
           }
@@ -1943,8 +2127,8 @@ window.MICROSITE_DATA = {
       if (STATE.observer) {
         STATE.observer.observe(video);
       } else {
-        const p = video.play();
-        if (p && typeof p.catch === 'function') p.catch(function () {});
+        // Fallback untuk browser lama tanpa IntersectionObserver
+        loadAndPlayVideo(video, false);
       }
     });
   }
@@ -1962,12 +2146,17 @@ window.MICROSITE_DATA = {
     const errDetail = document.getElementById('modal-error-detail');
     const cdnBadge = document.getElementById('modal-cdn-badge');
 
-    // Jeda semua video autoplay latar belakang agar suara tidak bertumpuk
+    // Pada mobile/iOS, lepas decoder video latar belakang agar slot decoder modal selalu aman
     document.querySelectorAll('video.auto-clip').forEach(function (v) {
-      if (!v.paused) v.pause();
+      if (isMobileDevice()) {
+        unloadVideo(v);
+      } else if (!v.paused) {
+        v.pause();
+      }
     });
 
     STATE.modalOpen = true;
+    STATE.currentModalClipId = clip.id;
     errBox.classList.add('hidden');
     errBox.classList.remove('flex');
     modalVideo.classList.remove('hidden');
@@ -1979,8 +2168,8 @@ window.MICROSITE_DATA = {
     cdnBadge.textContent = 'GitHub Pages (v2)';
 
     modalVideo.dataset.usedFallback = '0';
-    modalVideo.dataset.fallback = fallbackUrl(clip.file);
-    modalVideo.src = primaryUrl(clip.file);
+    modalVideo.dataset.fallbackSrc = fallbackUrl(clip.file);
+    modalVideo.setAttribute('src', primaryUrl(clip.file));
     modalVideo.muted = false;
     modalVideo.volume = 1;
     modalVideo.load();
@@ -1997,10 +2186,11 @@ window.MICROSITE_DATA = {
     }
 
     modalVideo.onerror = function () {
+      if (!STATE.modalOpen || !modalVideo.getAttribute('src')) return;
       if (modalVideo.dataset.usedFallback !== '1') {
         modalVideo.dataset.usedFallback = '1';
         cdnBadge.textContent = 'jsDelivr Fallback (@c90183f)';
-        modalVideo.src = modalVideo.dataset.fallback;
+        modalVideo.setAttribute('src', modalVideo.dataset.fallbackSrc);
         modalVideo.load();
         const fp = modalVideo.play();
         if (fp && typeof fp.catch === 'function') fp.catch(function () {});
@@ -2020,6 +2210,7 @@ window.MICROSITE_DATA = {
     const modalVideo = document.getElementById('modal-video-el');
     if (!modal || !STATE.modalOpen) return;
 
+    modalVideo.onerror = null;
     modalVideo.pause();
     modalVideo.removeAttribute('src');
     modalVideo.load();
@@ -2028,15 +2219,24 @@ window.MICROSITE_DATA = {
     modal.classList.add('hidden');
     document.body.style.overflow = '';
     STATE.modalOpen = false;
+    STATE.currentModalClipId = null;
 
-    // Lanjutkan autoplay untuk video yang sedang terlihat di viewport
+    // Muat ulang / lanjutkan autoplay untuk video yang sedang berada di sekitar viewport (rootMargin 200px)
+    const vh = window.innerHeight || document.documentElement.clientHeight;
     document.querySelectorAll('video.auto-clip').forEach(function (v) {
       const rect = v.getBoundingClientRect();
-      const vh = window.innerHeight || document.documentElement.clientHeight;
-      const visibleHeight = Math.min(rect.bottom, vh) - Math.max(rect.top, 0);
-      if (rect.height > 0 && visibleHeight / rect.height >= 0.35) {
-        const p = v.play();
-        if (p && typeof p.catch === 'function') p.catch(function () {});
+      const inRange = rect.bottom >= -200 && rect.top <= vh + 200;
+      if (inRange) {
+        if (!v.getAttribute('src') || v.dataset.loaded !== '1') {
+          v.dataset.usedFallback = '0';
+          loadAndPlayVideo(v, false);
+        } else {
+          const shell = document.getElementById(v.id + '-shell');
+          if (shell && shell.classList.contains('has-error')) return;
+          v.dataset.active = '1';
+          const p = v.play();
+          if (p && typeof p.catch === 'function') p.catch(function () {});
+        }
       }
     });
   }
@@ -2968,6 +3168,33 @@ window.MICROSITE_DATA = {
   function initGlobalInteractions() {
     // Delegasi tombol Mute/Unmute & Perbesar (Modal)
     document.addEventListener('click', function (ev) {
+      const retryBtn = ev.target.closest('[data-action="retry-video"]');
+      if (retryBtn) {
+        const videoId = retryBtn.getAttribute('data-target');
+        const video = document.getElementById(videoId);
+        if (video) {
+          const shell = document.getElementById(video.id + '-shell');
+          if (shell) shell.classList.remove('has-error');
+          video.dataset.usedFallback = '0';
+          video.dataset.unloading = '0';
+          video.dataset.active = '1';
+          video.dataset.loaded = '1';
+          enforceActiveVideoBudget(video);
+          STATE.activeVideos.add(video);
+          const primary = video.getAttribute('data-src');
+          if (primary) {
+            setStatusPill(video, 'MUAT...');
+            video.setAttribute('src', primary);
+            try {
+              video.load();
+            } catch (err) {}
+            const p = video.play();
+            if (p && typeof p.catch === 'function') p.catch(function () {});
+          }
+        }
+        return;
+      }
+
       const muteBtn = ev.target.closest('[data-action="toggle-mute"]');
       if (muteBtn) {
         const videoId = muteBtn.getAttribute('data-target');
@@ -2980,7 +3207,9 @@ window.MICROSITE_DATA = {
           const label = muteBtn.querySelector('.mute-label');
           if (icon) icon.setAttribute('data-lucide', isUnmuted ? 'volume-2' : 'volume-x');
           if (label) label.textContent = isUnmuted ? 'Suara' : 'Mute';
-          if (isUnmuted && video.paused) {
+          if (isUnmuted && !video.getAttribute('src')) {
+            loadAndPlayVideo(video, false);
+          } else if (isUnmuted && video.paused) {
             const p = video.play();
             if (p && typeof p.catch === 'function') p.catch(function () {});
           }
@@ -3026,10 +3255,18 @@ window.MICROSITE_DATA = {
       });
     }
 
-    // Tutup Modal
+    // Tutup & Coba Muat Ulang Modal
     const modal = document.getElementById('video-modal');
     const closeBtn = document.getElementById('modal-close-btn');
+    const modalRetryBtn = document.getElementById('modal-retry-btn');
     if (closeBtn) closeBtn.addEventListener('click', closeVideoModal);
+    if (modalRetryBtn) {
+      modalRetryBtn.addEventListener('click', function () {
+        if (STATE.currentModalClipId) {
+          openVideoModal(STATE.currentModalClipId);
+        }
+      });
+    }
     if (modal) {
       modal.addEventListener('click', function (ev) {
         if (ev.target === modal) closeVideoModal();
